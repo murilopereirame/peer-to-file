@@ -39,6 +39,7 @@ itself the largest single risk (see F0).
 | Transfer-token HMAC secret | `meta.transfer_secret` (SQLite, hex) | Forge webseed/tracker tokens. |
 | Cipher master secret | `meta.cipher_secret` (SQLite) | Derive every file's transfer-encryption key. |
 | Server ECDH private key | `meta.ecdh_private_key` (SQLite) | Unwrap transfer keys off the wire. |
+| Saved file hashes | `file_hashes` (SQLite): paths, sizes, piece hashes and plaintext SHA-256 | Learn which files were shared. Holds no file content or keys. |
 | Activity log | In-memory ring buffer | Usernames, IPs, file paths, infohashes. |
 
 Note that the SQLite database is the crown jewels: it holds the three long-lived secrets

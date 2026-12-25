@@ -15,6 +15,7 @@ export function testConfig (overrides: Partial<Config> & Pick<Config, 'root'>): 
     dbPath: ':memory:',
     seedIdleMs: 60 * 60 * 1000,
     seedSweepIntervalMs: 60 * 60 * 1000,
+    hashScanIntervalMs: 0,
     secureCookies: 'off',
     trustProxy: false,
     followSymlinks: true,

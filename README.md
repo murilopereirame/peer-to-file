@@ -142,6 +142,13 @@ Clicking **Download**:
    (no pre-generated `.torrent` files), caches the metadata, and returns a full `.torrent`
    (plus a magnet URI) whose announce URL points at the **embedded tracker** and whose
    `url-list` points at `/api/raw` as a BEP-19 HTTP webseed.
+   Hashing a big file takes minutes the first time, so clients ask with `async=1`:
+   until the metadata is ready the server answers `202 {"preparing": true, "bytesDone",
+   "bytesTotal"}` with `Retry-After`, and the client polls instead of holding one long
+   request open (which a client, proxy or NAT timeout used to cut, failing the download).
+   Requests without `async=1` still wait for the answer, as before.
+   The hashes are saved in the server's database, and new files are hashed in the background,
+   so usually they are ready — see "Saved file hashes" below.
 2. The same request starts the server-side WebTorrent client seeding that file.
 3. The browser adds the torrent: it meets the seeder through the embedded WebSocket
    tracker and pulls pieces over **WebRTC data channels**, with the **HTTP webseed as a
@@ -150,9 +157,42 @@ Clicking **Download**:
 4. On completion the file is streamed to disk without ever being held in memory as a
    single Blob — see "Saving without running out of memory" below.
 
+The client side of this — waiting while a file is prepared (with retries and backoff),
+the ECDH key exchange, and for headless clients the resumable HTTP download — comes from
+[p2f-lib](https://github.com/murilopereirame/p2f-lib), the C library the PS4 app
+([P2PS](https://github.com/murilopereirame/p2ps)) links natively and the web and desktop
+apps load as WebAssembly. The bulk AES-CTR of the torrent pieces stays on WebCrypto for speed.
+
 No DHT, no PEX, no public trackers: torrents are flagged `private` and both sides only
 announce to the embedded tracker. STUN/TURN are not used — on a VPN, host candidates are
 enough.
+
+### Saved file hashes
+
+The full hashes of a file (piece hashes and SHA-256) are kept in the `P2F_DB` database, and
+looked up by its size, modification time and a **pre-hash**: a hash of 16 blocks of 64 KiB
+spread over the file, which takes a moment to compute whatever the file's size. When all
+three match, the saved hashes are used and the file isn't read again:
+
+- after a **server restart**;
+- after a **rename or move**, inside the app or outside it, as long as the modification time
+  is kept. A second copy next to the original is hashed on its own.
+
+**Background hashing.** The server scans all mounts at startup and every 15 minutes after
+that (`P2F_HASH_SCAN_INTERVAL_MS`), and hashes files that are new or changed, so that even a
+first download can start right away. It hashes one file at a time at 50 MB/s at most, and
+waits while a file somebody asked for is being hashed. Files modified in the last minute are
+left for the next scan, as they may still be being copied.
+
+**Changes.** A changed file is hashed again: when it is next requested, or by the next scan if
+that comes first. A change shows in the size, the modification time, the samples, or the
+inode change time, which the system updates on every write and which can't be set back, so
+an edit that restores the modification time is noticed too. Changing only a file's
+permissions or owner also updates it, and costs one re-hash. Renaming does as well, so a
+moved file is usable at once with its saved hashes and the next scan reads it in full to
+verify them. Damage on the disk itself, with no write involved, is not detected.
+
+Entries of files that have been gone for 180 days are removed when the server starts.
 
 ### Resumability, pause and cancel
 
@@ -214,15 +254,23 @@ the file but not for twice the file, the download completes and then the save fa
 All three save paths above avoid that by *draining*: the final file is assembled by a
 single sequential pass over the pieces, and each piece is deleted from the store the
 moment that pass moves past it. Disk use falls as the output grows, so the peak stays
-near 1x the file size instead of 2x. Both the web client and the desktop app use the
-same store (`packages/shared/src/opfsChunkStore.ts`) specifically because this needs a
-store that can release individual pieces — WebTorrent's built-in browser store can only
+near 1x the file size instead of 2x. The web client uses its own store
+(`packages/shared/src/opfsChunkStore.ts`), and the desktop app an equivalent disk-backed
+one in a user-chosen cache folder (`apps/desktop/src/lib/fsChunkStore.ts`), specifically
+because this needs a store that can release individual pieces — WebTorrent's built-in browser store can only
 be discarded whole, at the end.
 
 The trade-off is deliberate: once a save has started reading, its pieces are gone, so a
 save that fails partway through can't be retried from what's on disk and the file has to
 be fetched again. A save that fails *before* the read starts — the common case, a
 dismissed Save As dialog — leaves the pieces intact and can still be retried.
+
+"Moves past it" means the save itself has consumed that piece, as reported by the
+file reader that decrypts the stream. It is never inferred from reads of the store in
+general: a finished torrent keeps seeding, and WebTorrent reads the store to serve
+pieces to other peers too. When a peer's read of a far-ahead piece counted as save
+progress, every piece before it was deleted before the save got to it, and the save
+ended early with a truncated file and no error.
 
 All OPFS piece reads/writes run in a dedicated worker via `FileSystemSyncAccessHandle`
 rather than the main-thread `createWritable()` stream. A sync access handle holds an
@@ -377,11 +425,25 @@ image declares a `HEALTHCHECK` against it out of the box.
 
 ### Docker Compose (recommended)
 
-Edit `docker-compose.yml` (VPN IP + directory to share), then:
+A prebuilt image is published to GitHub Container Registry for `linux/amd64` and
+`linux/arm64`:
+
+| Tag | What it is |
+| --- | --- |
+| `ghcr.io/murilopereirame/peer-to-file:latest` | newest release |
+| `ghcr.io/murilopereirame/peer-to-file:1.5.0` (also `1.5`, `1`) | a specific release |
+| `ghcr.io/murilopereirame/peer-to-file:main` | latest commit on `main` |
+
+Grab `docker-compose.yml` (you don't need the rest of the repo), edit the VPN IP and the
+directory to share, then:
 
 ```sh
-docker compose up -d --build
+docker compose up -d
+docker compose pull && docker compose up -d   # update later
 ```
+
+To build the image yourself from a checkout instead, replace the `image:` line with
+`build: .` and run `docker compose up -d --build`.
 
 Open `http://<vpn-ip>:8000` from the client machine, and that's it — the page always talks
 to the origin it was loaded from, so there's nothing to type or configure client-side.
@@ -416,9 +478,10 @@ the backend.
 | `P2F_TRACKER_PORT` | `8001`      | Legacy tracker port — no longer opened (the tracker is served only at `/tracker` on the main port); kept for compatibility |
 | `P2F_PUBLIC_HOST`  | *(unset)*   | Host override for tracker/webseed URLs handed to clients (only needed behind port remapping; normally derived from each request's `Host` header) |
 | `P2F_PUBLIC_URL`   | *(unset)*   | Public origin when behind a reverse proxy, e.g. `https://files.example.com` — see below |
-| `P2F_DB`           | `./p2f.db`  | SQLite database for users/sessions/API tokens/download history (`/config/p2f.db` in Docker) |
+| `P2F_DB`           | `./p2f.db`  | SQLite database for users/sessions/API tokens/download history/file hashes (`/config/p2f.db` in Docker) |
 | `P2F_SEED_IDLE_MS` | `3600000` | Idle time (ms, no connected peers) before a seeded torrent is dropped from the WebRTC swarm (re-added on the next request). Default 1 h |
 | `P2F_SEED_SWEEP_INTERVAL_MS` | `3600000` | How often (ms) the reaper sweeps for idle torrents. Default 1 h |
+| `P2F_HASH_SCAN_INTERVAL_MS` | `900000` | Pause (ms) between background scans that hash new and changed files (see "Saved file hashes"). Default 15 min, `0` turns them off |
 | `P2F_SECURE_COOKIES` | `auto`    | Mark auth cookies `Secure`: `auto` (derive from the effective scheme), `on`, or `off` |
 | `P2F_TRUST_PROXY`  | `off`       | Trust `X-Forwarded-*` from a front proxy (needed for correct client IPs / `Secure` behind nginx) |
 | `P2F_DISABLE_SYMLINKS` | `off`   | When `on`, symlinks are treated as if they don't exist — hidden from browsing/search and any path through one 404s. Default `off`: a symlinked file or folder that stays inside the shared root is followed and displayed like a regular one (with a small link badge), same as before this option existed |
@@ -463,6 +526,8 @@ npm run e2e     # real-browser end-to-end: login, pause/resume, server-restart
 CI (GitHub Actions, `.github/workflows/ci.yml`) runs the same three layers on every pull
 request: typecheck + tests on Node 22 and 24, the browser end-to-end, and a Docker image
 build.
+`.github/workflows/docker-publish.yml` pushes the image to GHCR: on a published release
+(version tags + `latest`) and on every push to `main` (`main` tag).
 
 ## Design decisions (v1)
 
