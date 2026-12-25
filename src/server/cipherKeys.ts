@@ -7,10 +7,12 @@ export interface FileCipher {
   iv: Buffer
   /** Plaintext size in bytes; CTR is length-preserving, so also the ciphertext size. */
   size: number
+  /** The identity the key was derived from. */
+  keyId: string
 }
 
 export interface CipherKeys {
-  /** Deterministic AES-256-CTR key+IV for a file, derived from its identity. Cheap: a stat plus HKDF, no I/O over the data. */
+  /** Deterministic AES-256-CTR key+IV for a file, derived from its identity. Cheap: a stat, a lookup and HKDF, no I/O over the data. */
   getKeys (absPath: string): Promise<FileCipher>
   /**
    * A Readable of ciphertext for the plaintext byte range [start, end]
@@ -23,12 +25,19 @@ export interface CipherKeys {
 /** Read size for the on-the-fly encryptor: small enough that a transfer never holds much ciphertext, large enough to keep the pipe full. */
 const READ_CHUNK = 64 * 1024
 
-export function createCipherKeys (masterSecret: Buffer): CipherKeys {
+/**
+ * `savedKeyId` returns the identity a file was hashed under, if that was not
+ * its current path: a moved file keeps its key so its saved hashes stay valid.
+ */
+export function createCipherKeys (
+  masterSecret: Buffer,
+  savedKeyId: (absPath: string, size: number, mtimeMs: number) => string | null = () => null
+): CipherKeys {
   async function getKeys (absPath: string): Promise<FileCipher> {
     const st = await fs.stat(absPath)
-    const identity = `${absPath}:${st.size}:${st.mtimeMs}`
-    const { key, iv } = deriveFileCipher(masterSecret, identity)
-    return { key, iv, size: st.size }
+    const keyId = savedKeyId(absPath, st.size, st.mtimeMs) ?? `${absPath}:${st.size}:${st.mtimeMs}`
+    const { key, iv } = deriveFileCipher(masterSecret, keyId)
+    return { key, iv, size: st.size, keyId }
   }
 
   function encryptedRange (absPath: string, key: Buffer, iv: Buffer, start: number, end: number): Readable {

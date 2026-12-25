@@ -133,7 +133,7 @@ export function resolveDirectory (inputPath: string, label = 'directory'): strin
  *                    https://files.example.com — implies wss announce via
  *                    <origin>/tracker and takes precedence over P2F_PUBLIC_HOST
  *   P2F_DB           SQLite database path for users/sessions/API tokens and
- *                    download history (default ./p2f.db)
+ *                    download history and file hashes (default ./p2f.db)
  *   P2F_SEED_IDLE_MS         idle time (no peers) before a seeded torrent is dropped (default 1h)
  *   P2F_SEED_SWEEP_INTERVAL_MS  how often the seed reaper runs (default 1h)
  *   P2F_SECURE_COOKIES   'auto' (default), 'on' or 'off' — mark auth cookies Secure

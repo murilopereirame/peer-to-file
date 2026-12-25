@@ -8,6 +8,7 @@ import parseTorrent, { toMagnetURI, toTorrentFile, type ParsedTorrent } from 'pa
 import { BrowseError } from './browse.ts'
 import { CIPHER_ALGO } from './cipher.ts'
 import type { CipherKeys } from './cipherKeys.ts'
+import { preHash, type FileFingerprint, type FileHashes, type SavedHashes } from './fileHashes.ts'
 
 export interface RenderedTorrent {
   torrentFile: Uint8Array
@@ -43,6 +44,8 @@ export interface TorrentStore {
 /**
  * On-demand torrent metadata store. Hashing a file is expensive, so parsed
  * metadata is cached per absolute path and invalidated when size/mtime change.
+ * With `saved`, it is also kept in the database (fileHashes.ts), so a restart
+ * or a rename doesn't hash the file again.
  * The info dict (and therefore the infohash) is deterministic for unchanged
  * file content, so it survives server restarts — a client holding old metadata
  * can keep downloading after the server comes back.
@@ -54,13 +57,16 @@ export interface TorrentStore {
  * the webseed and WebRTC seeder serve, without ever materializing the whole
  * ciphertext. The same pass hashes the plaintext for the end-to-end checksum.
  */
-export function createTorrentStore (cipherKeys: CipherKeys): TorrentStore {
+export function createTorrentStore (cipherKeys: CipherKeys, saved?: FileHashes): TorrentStore {
   interface Entry {
     key: string
     promise: Promise<TorrentMeta>
     size: number
     /** Plaintext bytes hashed so far. */
     bytesDone: number
+    /** Resolves once it is known whether saved hashes can be used: by then
+     * `result` is set if they can, else the full hashing has started. */
+    lookedUp: Promise<void>
     /** Set once the promise settles. */
     result?: { meta: TorrentMeta } | { error: unknown }
   }
@@ -74,13 +80,16 @@ export function createTorrentStore (cipherKeys: CipherKeys): TorrentStore {
     const key = `${st.size}:${st.mtimeMs}`
     let entry = cache.get(absPath)
     if (!entry || entry.key !== key) {
-      const fresh: Entry = { key, size: st.size, bytesDone: 0, promise: Promise.resolve(null as unknown as TorrentMeta) }
-      fresh.promise = buildMeta(absPath, st.size, n => { fresh.bytesDone += n })
-      fresh.promise.then(meta => { fresh.result = { meta } }, error => {
+      const fresh: Entry = { key, size: st.size, bytesDone: 0, promise: Promise.resolve(null as unknown as TorrentMeta), lookedUp: Promise.resolve() }
+      let onHashing = (): void => {}
+      const hashing = new Promise<void>(resolve => { onHashing = resolve })
+      fresh.promise = loadOrBuild(absPath, st.size, st.mtimeMs, onHashing, n => { fresh.bytesDone += n })
+      const settled = fresh.promise.then(meta => { fresh.result = { meta } }, error => {
         fresh.result = { error }
         // don't cache failures
         if (cache.get(absPath) === fresh) cache.delete(absPath)
       })
+      fresh.lookedUp = Promise.race([hashing, settled])
       cache.set(absPath, fresh)
       entry = fresh
     }
@@ -93,6 +102,7 @@ export function createTorrentStore (cipherKeys: CipherKeys): TorrentStore {
 
   async function status (absPath: string): Promise<MetaStatus> {
     const entry = await entryFor(absPath)
+    await entry.lookedUp
     if (entry.result) {
       if ('meta' in entry.result) return { ready: true, meta: entry.result.meta }
       throw entry.result.error
@@ -100,8 +110,49 @@ export function createTorrentStore (cipherKeys: CipherKeys): TorrentStore {
     return { ready: false, bytesDone: entry.bytesDone, bytesTotal: entry.size }
   }
 
-  async function buildMeta (absPath: string, size: number, onBytes: (n: number) => void): Promise<TorrentMeta> {
-    const { key, iv } = await cipherKeys.getKeys(absPath)
+  async function loadOrBuild (
+    absPath: string, size: number, mtimeMs: number, onHashing: () => void, onBytes: (n: number) => void
+  ): Promise<TorrentMeta> {
+    if (!saved) {
+      onHashing()
+      return (await buildMeta(absPath, size, onBytes)).built
+    }
+    const fp: FileFingerprint = { size, mtimeMs, preHash: await preHash(absPath, size) }
+    const hit = await saved.find(absPath, fp)
+    if (hit) {
+      try {
+        return await fromSaved(hit, path.basename(absPath))
+      } catch {
+        // Unreadable: drop it and hash the file again.
+        saved.forget(absPath)
+      }
+    }
+    onHashing()
+    const { built, keyId } = await buildMeta(absPath, size, onBytes)
+    // A file written to while it was being read has a hash of neither version.
+    const after = await fs.stat(absPath)
+    if (after.size === size && after.mtimeMs === mtimeMs) {
+      saved.save(absPath, fp, keyId, {
+        torrent: toTorrentFile({ ...built.meta, announce: [], urlList: [] }),
+        plain_sha256: built.plainSha256
+      })
+    }
+    return built
+  }
+
+  async function fromSaved (hit: SavedHashes, name: string): Promise<TorrentMeta> {
+    let meta = await parseTorrent(hit.torrent)
+    if (meta.name !== name) {
+      // Renamed since: the piece hashes hold, but the torrent carries the name.
+      meta = await parseTorrent(toTorrentFile({ ...meta, info: { ...meta.info, name: Buffer.from(name) } }))
+    }
+    return { meta, plainSha256: hit.plain_sha256 }
+  }
+
+  async function buildMeta (
+    absPath: string, size: number, onBytes: (n: number) => void
+  ): Promise<{ built: TorrentMeta, keyId: string }> {
+    const { key, iv, keyId } = await cipherKeys.getKeys(absPath)
     const plainHash = crypto.createHash('sha256')
 
     const read = fsSync.createReadStream(absPath)
@@ -126,7 +177,7 @@ export function createTorrentStore (cipherKeys: CipherKeys): TorrentStore {
       })
     })
 
-    return { meta, plainSha256: plainHash.digest('hex') }
+    return { built: { meta, plainSha256: plainHash.digest('hex') }, keyId }
   }
 
   async function inProgress (absPath: string): Promise<MetaStatus | null> {

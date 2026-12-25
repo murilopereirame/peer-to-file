@@ -70,6 +70,23 @@ export interface DownloadHistoryEntry {
   duration_ms: number | null
 }
 
+/** The full hashes of one file, saved so it isn't read again (see fileHashes.ts). */
+export interface FileHashRow {
+  /** Absolute path. */
+  path: string
+  size: number
+  mtime_ms: number
+  /** Hash of a few samples of the file: cheap to compute, unlike the rest. */
+  pre_hash: string
+  /** Identity the transfer key is derived from (see cipherKeys.ts). A moved
+   *  file keeps its original one, since the hashes cover the ciphertext. */
+  key_id: string
+  /** .torrent file without tracker or webseed URLs: holds the piece hashes. */
+  torrent: Uint8Array
+  /** SHA-256 of the plaintext (hex). */
+  plain_sha256: string
+}
+
 // N raised to 2^17 (OWASP guidance). Old hashes stored with a smaller N still
 // verify — the parameters are encoded in each hash string — and are upgraded
 // transparently on the next successful login (see needsRehash / upgrade below).
@@ -196,6 +213,18 @@ export class AuthDb {
         denied_at INTEGER NOT NULL,
         PRIMARY KEY (mount_id, user_id)
       );
+      CREATE TABLE IF NOT EXISTS file_hashes (
+        path TEXT PRIMARY KEY,
+        size INTEGER NOT NULL,
+        mtime_ms REAL NOT NULL,
+        pre_hash TEXT NOT NULL,
+        key_id TEXT NOT NULL,
+        torrent BLOB NOT NULL,
+        plain_sha256 TEXT NOT NULL,
+        last_used_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_file_hashes_fingerprint
+        ON file_hashes(pre_hash, size, mtime_ms);
     `)
     // Added after the initial release — CREATE TABLE IF NOT EXISTS above
     // leaves an existing table's columns untouched, so a pre-existing
@@ -486,6 +515,52 @@ export class AuthDb {
     this.db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)')
       .run('ecdh_private_key', privateKey.toString('hex'))
     return privateKey
+  }
+
+  // --- file hashes ---------------------------------------------------------
+
+  getFileHash (path: string): FileHashRow | null {
+    const row = this.db.prepare(
+      'SELECT path, size, mtime_ms, pre_hash, key_id, torrent, plain_sha256 FROM file_hashes WHERE path = ?'
+    ).get(path) as unknown as (FileHashRow | undefined)
+    return row ?? null
+  }
+
+  /** Files last seen with this size, mtime and pre-hash, whatever their path. */
+  findFileHashes (size: number, mtimeMs: number, preHash: string): FileHashRow[] {
+    return this.db.prepare(`
+      SELECT path, size, mtime_ms, pre_hash, key_id, torrent, plain_sha256 FROM file_hashes
+      WHERE pre_hash = ? AND size = ? AND mtime_ms = ? ORDER BY last_used_at DESC
+    `).all(preHash, size, mtimeMs) as unknown as FileHashRow[]
+  }
+
+  /** The key identity saved for a file, if it is unchanged since. */
+  fileKeyId (path: string, size: number, mtimeMs: number): string | null {
+    const row = this.db.prepare(
+      'SELECT key_id FROM file_hashes WHERE path = ? AND size = ? AND mtime_ms = ?'
+    ).get(path, size, mtimeMs) as ({ key_id: string } | undefined)
+    return row?.key_id ?? null
+  }
+
+  saveFileHash (row: FileHashRow): void {
+    this.db.prepare(`
+      INSERT OR REPLACE INTO file_hashes
+        (path, size, mtime_ms, pre_hash, key_id, torrent, plain_sha256, last_used_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(row.path, row.size, row.mtime_ms, row.pre_hash, row.key_id, row.torrent, row.plain_sha256, Date.now())
+  }
+
+  touchFileHash (path: string): void {
+    this.db.prepare('UPDATE file_hashes SET last_used_at = ? WHERE path = ?').run(Date.now(), path)
+  }
+
+  deleteFileHash (path: string): void {
+    this.db.prepare('DELETE FROM file_hashes WHERE path = ?').run(path)
+  }
+
+  /** Drops hashes not used for `maxAgeMs`, such as those of deleted files. */
+  pruneFileHashes (maxAgeMs: number): void {
+    this.db.prepare('DELETE FROM file_hashes WHERE last_used_at < ?').run(Date.now() - maxAgeMs)
   }
 
   // --- transfer history ---------------------------------------------------
