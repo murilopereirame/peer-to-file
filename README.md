@@ -147,8 +147,8 @@ Clicking **Download**:
    "bytesTotal"}` with `Retry-After`, and the client polls instead of holding one long
    request open (which a client, proxy or NAT timeout used to cut, failing the download).
    Requests without `async=1` still wait for the answer, as before.
-   The hashes are then saved in the server's database, so each file is only read in full
-   once — see "Saved file hashes" below.
+   The hashes are saved in the server's database, and new files are hashed in the background,
+   so usually they are ready — see "Saved file hashes" below.
 2. The same request starts the server-side WebTorrent client seeding that file.
 3. The browser adds the torrent: it meets the seeder through the embedded WebSocket
    tracker and pulls pieces over **WebRTC data channels**, with the **HTTP webseed as a
@@ -178,9 +178,21 @@ three match, the saved hashes are used and the file isn't read again:
 - after a **rename or move**, inside the app or outside it, as long as the modification time
   is kept. A second copy next to the original is hashed on its own.
 
-A changed file no longer matches and is hashed again. The one change this can't see is an
-edit that keeps the size and the modification time and falls between the sampled blocks.
-Entries nobody has used for 180 days are removed when the server starts.
+**Background hashing.** The server scans all mounts at startup and every 15 minutes after
+that (`P2F_HASH_SCAN_INTERVAL_MS`), and hashes files that are new or changed, so that even a
+first download can start right away. It hashes one file at a time at 50 MB/s at most, and
+waits while a file somebody asked for is being hashed. Files modified in the last minute are
+left for the next scan, as they may still be being copied.
+
+**Changes.** A changed file is hashed again: when it is next requested, or by the next scan if
+that comes first. A change shows in the size, the modification time, the samples, or the
+inode change time, which the system updates on every write and which can't be set back, so
+an edit that restores the modification time is noticed too. Changing only a file's
+permissions or owner also updates it, and costs one re-hash. Renaming does as well, so a
+moved file is usable at once with its saved hashes and the next scan reads it in full to
+verify them. Damage on the disk itself, with no write involved, is not detected.
+
+Entries of files that have been gone for 180 days are removed when the server starts.
 
 ### Resumability, pause and cancel
 
@@ -469,6 +481,7 @@ the backend.
 | `P2F_DB`           | `./p2f.db`  | SQLite database for users/sessions/API tokens/download history/file hashes (`/config/p2f.db` in Docker) |
 | `P2F_SEED_IDLE_MS` | `3600000` | Idle time (ms, no connected peers) before a seeded torrent is dropped from the WebRTC swarm (re-added on the next request). Default 1 h |
 | `P2F_SEED_SWEEP_INTERVAL_MS` | `3600000` | How often (ms) the reaper sweeps for idle torrents. Default 1 h |
+| `P2F_HASH_SCAN_INTERVAL_MS` | `900000` | Pause (ms) between background scans that hash new and changed files (see "Saved file hashes"). Default 15 min, `0` turns them off |
 | `P2F_SECURE_COOKIES` | `auto`    | Mark auth cookies `Secure`: `auto` (derive from the effective scheme), `on`, or `off` |
 | `P2F_TRUST_PROXY`  | `off`       | Trust `X-Forwarded-*` from a front proxy (needed for correct client IPs / `Secure` behind nginx) |
 | `P2F_DISABLE_SYMLINKS` | `off`   | When `on`, symlinks are treated as if they don't exist — hidden from browsing/search and any path through one 404s. Default `off`: a symlinked file or folder that stays inside the shared root is followed and displayed like a regular one (with a small link badge), same as before this option existed |

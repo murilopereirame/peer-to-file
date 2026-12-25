@@ -76,6 +76,9 @@ export interface FileHashRow {
   path: string
   size: number
   mtime_ms: number
+  /** Inode change time. Unlike mtime no tool can set it, so it tells an edit
+   *  that restored the mtime. Null: not verified since the file was moved. */
+  ctime_ms: number | null
   /** Hash of a few samples of the file: cheap to compute, unlike the rest. */
   pre_hash: string
   /** Identity the transfer key is derived from (see cipherKeys.ts). A moved
@@ -217,6 +220,7 @@ export class AuthDb {
         path TEXT PRIMARY KEY,
         size INTEGER NOT NULL,
         mtime_ms REAL NOT NULL,
+        ctime_ms REAL,
         pre_hash TEXT NOT NULL,
         key_id TEXT NOT NULL,
         torrent BLOB NOT NULL,
@@ -521,7 +525,7 @@ export class AuthDb {
 
   getFileHash (path: string): FileHashRow | null {
     const row = this.db.prepare(
-      'SELECT path, size, mtime_ms, pre_hash, key_id, torrent, plain_sha256 FROM file_hashes WHERE path = ?'
+      'SELECT path, size, mtime_ms, ctime_ms, pre_hash, key_id, torrent, plain_sha256 FROM file_hashes WHERE path = ?'
     ).get(path) as unknown as (FileHashRow | undefined)
     return row ?? null
   }
@@ -529,9 +533,17 @@ export class AuthDb {
   /** Files last seen with this size, mtime and pre-hash, whatever their path. */
   findFileHashes (size: number, mtimeMs: number, preHash: string): FileHashRow[] {
     return this.db.prepare(`
-      SELECT path, size, mtime_ms, pre_hash, key_id, torrent, plain_sha256 FROM file_hashes
+      SELECT path, size, mtime_ms, ctime_ms, pre_hash, key_id, torrent, plain_sha256 FROM file_hashes
       WHERE pre_hash = ? AND size = ? AND mtime_ms = ? ORDER BY last_used_at DESC
     `).all(preHash, size, mtimeMs) as unknown as FileHashRow[]
+  }
+
+  /** What tells whether a file changed, without loading its hashes. */
+  getFileHashStat (path: string): { size: number, mtime_ms: number, ctime_ms: number | null, last_used_at: number } | null {
+    const row = this.db.prepare(
+      'SELECT size, mtime_ms, ctime_ms, last_used_at FROM file_hashes WHERE path = ?'
+    ).get(path) as unknown as ({ size: number, mtime_ms: number, ctime_ms: number | null, last_used_at: number } | undefined)
+    return row ?? null
   }
 
   /** The key identity saved for a file, if it is unchanged since. */
@@ -545,9 +557,16 @@ export class AuthDb {
   saveFileHash (row: FileHashRow): void {
     this.db.prepare(`
       INSERT OR REPLACE INTO file_hashes
-        (path, size, mtime_ms, pre_hash, key_id, torrent, plain_sha256, last_used_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(row.path, row.size, row.mtime_ms, row.pre_hash, row.key_id, row.torrent, row.plain_sha256, Date.now())
+        (path, size, mtime_ms, ctime_ms, pre_hash, key_id, torrent, plain_sha256, last_used_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(row.path, row.size, row.mtime_ms, row.ctime_ms, row.pre_hash, row.key_id, row.torrent, row.plain_sha256, Date.now())
+  }
+
+  /** Carries a file's hashes over to its new path, to be verified there. */
+  moveFileHash (from: string, to: string): void {
+    this.db.prepare(
+      'UPDATE OR REPLACE file_hashes SET path = ?, ctime_ms = NULL, last_used_at = ? WHERE path = ?'
+    ).run(to, Date.now(), from)
   }
 
   touchFileHash (path: string): void {

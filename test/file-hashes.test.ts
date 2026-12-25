@@ -102,6 +102,23 @@ test('a changed file is hashed again, even with the same size and mtime', async 
   assert.equal(srv.builds(), 2)
 })
 
+test('an edit between the samples that restores size and mtime is noticed', async () => {
+  const content = crypto.randomBytes(SIZE)
+  const abs = await write('a.bin', content)
+  const srv = boot()
+  const before = await srv.store.getMeta(abs)
+  const sampled = await preHash(abs, SIZE)
+
+  content[100 * 1024]! ^= 1
+  await write('a.bin', content)
+  assert.equal(await preHash(abs, SIZE), sampled)
+  for (const s of [srv, boot()]) {
+    const after = await s.store.getMeta(abs)
+    assert.notEqual(after.plainSha256, before.plainSha256)
+    await assertServes(abs, after, s.keys)
+  }
+})
+
 test('a lookalike next to the original is hashed on its own', async () => {
   const content = crypto.randomBytes(SIZE)
   const a = await write('a.bin', content)

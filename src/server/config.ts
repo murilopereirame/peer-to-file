@@ -30,6 +30,11 @@ export interface Config {
   /** How often the seed reaper sweeps for idle torrents. Default 1 hour. */
   seedSweepIntervalMs: number
   /**
+   * Pause between background scans that hash new and changed files ahead of
+   * their first download. Default 15 minutes; 0 turns them off.
+   */
+  hashScanIntervalMs: number
+  /**
    * Whether to mark auth cookies `Secure`. 'auto' (default) derives it from
    * the effective external scheme (P2F_PUBLIC_URL and, with P2F_TRUST_PROXY
    * on, X-Forwarded-Proto); 'on'/'off' force it.
@@ -136,6 +141,8 @@ export function resolveDirectory (inputPath: string, label = 'directory'): strin
  *                    download history and file hashes (default ./p2f.db)
  *   P2F_SEED_IDLE_MS         idle time (no peers) before a seeded torrent is dropped (default 1h)
  *   P2F_SEED_SWEEP_INTERVAL_MS  how often the seed reaper runs (default 1h)
+ *   P2F_HASH_SCAN_INTERVAL_MS  pause between background scans for new and changed
+ *                    files to hash (default 15 min, 0 = off)
  *   P2F_SECURE_COOKIES   'auto' (default), 'on' or 'off' — mark auth cookies Secure
  *   P2F_TRUST_PROXY  'on'/'off' (default off) — trust X-Forwarded-* from a proxy
  *   P2F_DISABLE_SYMLINKS  'on'/'off' (default off) — when on, symlinks are
@@ -155,6 +162,7 @@ export function loadConfig (env: NodeJS.ProcessEnv = process.env): Config {
     dbPath: env.P2F_DB || path.resolve('./p2f.db'),
     seedIdleMs: parseMs(env.P2F_SEED_IDLE_MS, 60 * 60 * 1000),
     seedSweepIntervalMs: parseMs(env.P2F_SEED_SWEEP_INTERVAL_MS, 60 * 60 * 1000),
+    hashScanIntervalMs: parseMs(env.P2F_HASH_SCAN_INTERVAL_MS, 15 * 60 * 1000),
     secureCookies: parseSecureCookies(env.P2F_SECURE_COOKIES),
     trustProxy: parseBool(env.P2F_TRUST_PROXY, false),
     followSymlinks: !parseBool(env.P2F_DISABLE_SYMLINKS, false)
