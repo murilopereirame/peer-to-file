@@ -1,6 +1,6 @@
-import type { StoredCredentials } from '../electron-env'
+import type { DownloadCompletedInfo, RepairPhase, RepairRequest, RepairResult, StoredCredentials } from '../electron-env'
 
-export type { StoredCredentials }
+export type { RepairPhase, StoredCredentials }
 
 // --- OS keychain (via `safeStorage` + IPC, see electron/credentials.cts) ---
 // This is the one thing that's genuinely a *secret* — everything else
@@ -87,19 +87,50 @@ export async function hashFile (path: string): Promise<string | null> {
  * matching on that let an old, already-finished download's completion
  * satisfy a brand new wait — resolving to the wrong path and, via the
  * checksum feature, hashing the wrong file entirely. */
-export async function registerPendingDownload (): Promise<number> {
-  return await window.p2f.registerPendingDownload()
+export async function registerPendingDownload (savePath?: string): Promise<number> {
+  return await window.p2f.registerPendingDownload(savePath)
 }
 
-/** Resolves with the finished download's actual save path once Electron's
- * download manager reports it done. */
-export async function awaitDownloadCompletion (ticketId: number, timeoutMs = 10 * 60_000): Promise<string> {
+/** Native Save dialog, shown by the main process (so it works whenever it's
+ * called, unlike the renderer's gesture-bound showSaveFilePicker). Resolves
+ * to the chosen path, or null if the user cancelled. */
+export async function askSavePath (suggestedName: string): Promise<string | null> {
+  return await window.p2f.askSavePath(suggestedName)
+}
+
+// --- Download cache folder ----------------------------------------------------
+// Where in-progress download parts are kept (see fsChunkStore.ts and
+// electron/pieceCache.cts). Unset means the app's own data folder.
+
+export async function defaultCacheDir (): Promise<string> {
+  return await window.p2f.defaultCacheDir()
+}
+
+export async function pickCacheFolder (): Promise<string | null> {
+  return await window.p2f.pickCacheFolder()
+}
+
+/** Resolves with where Electron's download manager put the finished
+ * download, and whether it says the write completed. */
+export async function awaitDownloadCompletion (ticketId: number, timeoutMs = 10 * 60_000): Promise<DownloadCompletedInfo> {
   const timeout = new Promise<never>((_resolve, reject) => {
     setTimeout(() => reject(new Error('timed out waiting for the download to finish')), timeoutMs)
   })
-  const info = await Promise.race([window.p2f.awaitDownloadCompletion(ticketId), timeout])
-  if (info.state !== 'completed') throw new Error(`download ${info.state}`)
-  return info.path
+  return await Promise.race([window.p2f.awaitDownloadCompletion(ticketId), timeout])
+}
+
+// --- Piece-level repair ------------------------------------------------------
+// See electron/pieceRepair.cts: checks every piece of a saved file and
+// re-fetches only the ones that are missing or damaged.
+
+export async function repairSavedDownload (
+  repairId: string, req: RepairRequest, onProgress: (phase: RepairPhase, done: number, total: number) => void
+): Promise<RepairResult> {
+  return await window.p2f.repairDownload(repairId, req, onProgress)
+}
+
+export async function cancelRepair (repairId: string): Promise<void> {
+  await window.p2f.cancelRepair(repairId)
 }
 
 // --- Plain settings (server URL, download folder, theme) -------------------
@@ -130,9 +161,22 @@ export const settings = {
     if (mode) await window.p2f.setSetting('theme', mode); else await window.p2f.deleteSetting('theme')
   },
 
+  /** null when the user hasn't picked one — i.e. the default inside the
+   * app's data folder (see defaultCacheDir). */
+  async getCustomCacheDir (): Promise<string | null> {
+    return (await window.p2f.getSetting<string>('cacheDir')) ?? null
+  },
+  /** The folder new downloads should keep their parts in. */
+  async getCacheDir (): Promise<string> {
+    return (await this.getCustomCacheDir()) ?? (await defaultCacheDir())
+  },
+  async setCacheDir (dir: string | null): Promise<void> {
+    if (dir) await window.p2f.setSetting('cacheDir', dir); else await window.p2f.deleteSetting('cacheDir')
+  },
+
   /** false (default): save straight to the default download folder, no
-   * dialog. true: prompt for a location on every download via the native
-   * Save dialog. */
+   * dialog. true: ask where to save (native Save dialog) every time a
+   * download is started. */
   async getAskBeforeSave (): Promise<boolean> {
     return (await window.p2f.getSetting<boolean>('askBeforeSave')) ?? false
   },
@@ -168,6 +212,13 @@ export interface SavedDownload {
   mountId?: number
   paused?: boolean
   infoHash?: string
+  /** Exact destination picked via "Save as…" / "ask each time"; unset means
+   * the default download folder. */
+  savePath?: string
+  /** Cache folder this download's parts live in — kept per download so
+   * changing the setting doesn't strand a half-finished one. Unset on
+   * entries saved by older versions (their parts were in OPFS). */
+  cacheDir?: string
   lastActiveAt: number
 }
 

@@ -7,6 +7,8 @@ import TrackerServer from 'bittorrent-tracker/server'
 import { loadConfig, type Config } from './config.ts'
 import { createTorrentStore } from './torrents.ts'
 import { createCipherKeys } from './cipherKeys.ts'
+import { createFileHashes } from './fileHashes.ts'
+import { startHashScanner } from './hashScanner.ts'
 import { startSeedReaper } from './seedReaper.ts'
 import { createKeyExchange } from './keyExchange.ts'
 import { createSeeder } from './seeder.ts'
@@ -45,6 +47,9 @@ function withTimeout (promise: Promise<void>, ms: number, label: string, log: Lo
   })
 }
 
+/** Saved hashes neither requested nor seen by a scan for this long are dropped at startup. */
+const FILE_HASH_MAX_AGE_MS = 180 * 24 * 60 * 60 * 1000
+
 export interface RunningServer {
   config: Config
   server: http.Server
@@ -66,6 +71,7 @@ export async function startServer (
 ): Promise<RunningServer> {
   const db = new AuthDb(config.dbPath)
   db.pruneExpiredSessions()
+  db.pruneFileHashes(FILE_HASH_MAX_AGE_MS)
   // The default mount always tracks the current P2F_ROOT — created on first
   // boot, kept in sync on every later one, so an operator changing the env
   // var doesn't have to also touch the database (see db.ts's
@@ -116,7 +122,7 @@ export async function startServer (
       })
     })
   }
-  const cipherKeys = createCipherKeys(db.cipherMasterSecret())
+  const cipherKeys = createCipherKeys(db.cipherMasterSecret(), (...file) => db.fileKeyId(...file))
   const keyExchange = createKeyExchange(db.ecdhPrivateKey())
 
   // Hourly reaper: stop seeding files no one is transferring, so a busy server
@@ -131,7 +137,8 @@ export async function startServer (
     intervalMs: config.seedSweepIntervalMs
   })
 
-  const store = createTorrentStore(cipherKeys)
+  const fileHashes = createFileHashes(db, log)
+  const store = createTorrentStore(cipherKeys, fileHashes)
   const app = createApp({ config, store, seeder, auth, activity, db, cipherKeys, keyExchange, version, log, setupToken })
   const server = http.createServer(app)
 
@@ -195,6 +202,15 @@ export async function startServer (
   const addr = server.address()
   if (config.port === 0 && addr && typeof addr === 'object') config.port = addr.port
 
+  const hashScanner = startHashScanner({
+    roots: () => db.listMounts().map(m => m.path),
+    store,
+    hashes: fileHashes,
+    activity,
+    log,
+    intervalMs: config.hashScanIntervalMs
+  })
+
   activity.add('server', `server started, serving ${config.root}`)
 
   log.info(`serving ${config.root}`)
@@ -209,6 +225,7 @@ export async function startServer (
 
   async function close (): Promise<void> {
     seedReaper.stop()
+    await withTimeout(hashScanner.stop(), 1000, 'hashScanner.stop()', log)
     await withTimeout(
       new Promise<void>(resolve => tracker.close(() => resolve())),
       3000, 'tracker.close()', log
