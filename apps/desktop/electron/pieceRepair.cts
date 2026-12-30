@@ -186,7 +186,7 @@ export async function findDamagedPieces (
 }
 
 const FETCH_ATTEMPTS = 4
-const PARALLEL_FETCHES = 4
+const PARALLEL_FETCHES = 8 // as many as a download (maxWebConns)
 
 /** Re-fetches `damaged` pieces, verifies each against its hash, decrypts it
  * and writes it into the file at its offset. Leaves the file at exactly the
