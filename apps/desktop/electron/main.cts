@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url'
 import { clearCredentials, loadCredentials, saveCredentials } from './credentials.cjs'
 import { clearCookiesForOrigin, getCookie, setCookie, performFetch, type FetchRequest } from './netFetch.cjs'
 import { getPiece, listKeys, putPiece, removeKey, removePieces } from './pieceCache.cjs'
-import { repairDownload, webseedFetcher, type RepairRequest } from './pieceRepair.cjs'
+import { repairDownload, type RepairRequest } from './pieceRepair.cjs'
 import { JsonStore } from './store.cjs'
 
 const APP_SCHEME = 'p2file'
@@ -309,7 +309,7 @@ ipcMain.handle('downloads:repair', async (e, repairId: string, req: RepairReques
   try {
     return await repairDownload(req, (phase, done, total) => {
       if (!e.sender.isDestroyed()) e.sender.send('downloads:repairProgress', repairId, phase, done, total)
-    }, controller.signal, webseedFetcher(req.webseed, refreshUrl))
+    }, controller.signal, { refreshUrl })
   } finally {
     repairs.delete(repairId)
   }

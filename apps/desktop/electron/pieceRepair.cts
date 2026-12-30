@@ -352,9 +352,10 @@ export function webseedFetcher (
 
 export async function repairDownload (
   req: RepairRequest, onProgress: RepairProgress = () => {}, signal: AbortSignal = new AbortController().signal,
-  fetchRange: FetchRange = webseedFetcher(req.webseed)
+  opts: { refreshUrl?: () => Promise<string>, fetchRange?: FetchRange } = {}
 ): Promise<RepairResult> {
   if (req.key.length !== 32 || req.iv.length !== 16) throw new Error('invalid transfer key')
+  const fetchRange = opts.fetchRange ?? webseedFetcher(req.webseed, opts.refreshUrl)
   const layout = parseTorrentLayout(req.torrent)
   const damaged = await findDamagedPieces(req.filePath, layout, req.key, req.iv, onProgress, signal)
   if (damaged.length > 0) {

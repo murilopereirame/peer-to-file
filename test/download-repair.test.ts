@@ -28,7 +28,7 @@ interface RepairModule {
   webseedFetcher: (url: string, refreshUrl?: () => Promise<string>, opts?: { idleMs?: number, outageMs?: number }) => FetchRange
   repairDownload: (
     req: { filePath: string, torrent: Uint8Array, key: Uint8Array, iv: Uint8Array, webseed: string },
-    onProgress?: unknown, signal?: AbortSignal, fetchRange?: FetchRange
+    onProgress?: unknown, signal?: AbortSignal, opts?: { fetchRange?: FetchRange }
   ) => Promise<{ pieces: number, damaged: number[] }>
 }
 
@@ -105,7 +105,7 @@ async function repairAndCheck (expectDamaged: number[]): Promise<void> {
   const fetched: number[] = []
   const real = repair.webseedFetcher(meta.webseed)
   const result = await repair.repairDownload({ filePath: out, torrent, key, iv, webseed: meta.webseed }, undefined, undefined,
-    async (start, end, signal) => { fetched.push(start / pieceLength); return await real(start, end, signal) })
+    { fetchRange: async (start, end, signal) => { fetched.push(start / pieceLength); return await real(start, end, signal) } })
   assert.deepEqual(result.damaged, expectDamaged, 'damaged pieces found')
   assert.deepEqual(fetched.sort((a, b) => a - b), expectDamaged, 'only the damaged pieces are fetched')
   assert.equal(sha256(await fs.readFile(out)), meta.plainSha256, 'repaired file matches the server')
@@ -155,7 +155,7 @@ test('data that fails its piece hash is never written', async () => {
   // Wrong bytes every time: the repair gives up (after its retries) with an error.
   await assert.rejects(
     repair.repairDownload({ filePath: out, torrent, key, iv, webseed: meta.webseed }, undefined, undefined,
-      async (start, end) => Buffer.alloc(end - start + 1)),
+      { fetchRange: async (start, end) => Buffer.alloc(end - start + 1) }),
     /hash check/
   )
   const after = await fs.readFile(out)
