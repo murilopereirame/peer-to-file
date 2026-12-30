@@ -699,9 +699,8 @@ export class TorrentDownloadManager {
       }
       return { savedTo: finalPath, checksumStatus: actualSha256 === null ? 'unavailable' : actualSha256 === plainSha256 ? 'ok' : 'mismatch' }
     } catch {
-      // No completion signal within the timeout — still likely saved fine
-      // (this only means we couldn't confirm it), so keep the best-guess
-      // path rather than losing "where did this go" entirely.
+      // The save never started, as far as Electron reported — keep the
+      // best-guess path rather than losing "where did this go" entirely.
       return { savedTo: guessedPath, checksumStatus: 'unavailable' }
     }
   }

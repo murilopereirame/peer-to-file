@@ -8,6 +8,7 @@ import { clearCredentials, loadCredentials, saveCredentials } from './credential
 import { clearCookiesForOrigin, getCookie, setCookie, performFetch, type FetchRequest } from './netFetch.cjs'
 import { getPiece, listKeys, putPiece, removeKey, removePieces } from './pieceCache.cjs'
 import { repairDownload, type RepairRequest } from './pieceRepair.cjs'
+import { watchForStall } from './stallWatch.cjs'
 import { JsonStore } from './store.cjs'
 
 const APP_SCHEME = 'p2file'
@@ -58,6 +59,8 @@ interface DownloadTicket {
   /** Exact destination chosen by the user ("Save as…" / "ask each time").
    * Unset means "the default download folder, renamed on collision". */
   savePath?: string
+  /** Set once Electron has started this download. */
+  item?: Electron.DownloadItem
   info?: DownloadCompletedInfo
   resolve?: (info: DownloadCompletedInfo) => void
 }
@@ -120,6 +123,7 @@ async function createWindow (): Promise<void> {
   mainWindow.webContents.session.on('will-download', (_event, item) => {
     const ticketId = pendingDownloadQueue.shift()
     const ticket = ticketId === undefined ? undefined : downloadTickets.get(ticketId)
+    if (ticket) ticket.item = item
     const dir = downloadDir.current
     if (ticket?.savePath) {
       // Already confirmed by the user in the native Save dialog (which asks
@@ -263,7 +267,29 @@ ipcMain.handle('downloads:awaitCompletion', async (_e, ticketId: number) => {
   const ticket = downloadTickets.get(ticketId)
   if (!ticket) throw new Error('unknown download ticket')
   if (ticket.info) { downloadTickets.delete(ticketId); return ticket.info }
-  return await new Promise<DownloadCompletedInfo>((resolve) => { ticket.resolve = resolve })
+  // No limit on the total time: a big file can take hours to write, and the
+  // renderer deletes the downloaded pieces as soon as this settles, which would
+  // cut off a save that is still running. Only a save that stops moving is
+  // given up on.
+  return await new Promise<DownloadCompletedInfo>((resolve, reject) => {
+    const stopWatching = watchForStall(() => ticket.item?.getReceivedBytes() ?? -1, () => {
+      downloadTickets.delete(ticketId)
+      ticket.resolve = undefined
+      const { item } = ticket
+      if (item) {
+        // Incomplete, which the renderer fixes with a repair. Paused so that it
+        // can't write to the file during that.
+        item.pause()
+        resolve({ filename: item.getFilename(), path: item.getSavePath(), state: 'interrupted' })
+      } else {
+        // Never started. Its place in the queue must not go to the next download.
+        const queued = pendingDownloadQueue.indexOf(ticketId)
+        if (queued !== -1) pendingDownloadQueue.splice(queued, 1)
+        reject(new Error('the save did not start'))
+      }
+    })
+    ticket.resolve = (info) => { stopWatching(); resolve(info) }
+  })
 })
 
 // Streamed (constant-memory) SHA-256 of a saved download, for the renderer
