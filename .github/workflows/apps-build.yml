@@ -24,7 +24,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
+          - platform: xcode-27
           - platform: ubuntu-latest
           - platform: windows-latest
     runs-on: ${{ matrix.platform }}
@@ -36,6 +36,27 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
+
+      # The newest release of Xcode on the machine; betas and release
+      # candidates are skipped. DEVELOPER_DIR needs no sudo and leaves the
+      # machine's own Xcode choice alone.
+      - name: Use the latest Xcode
+        if: runner.os == 'macOS'
+        run: |
+          newest=$(
+            for app in /Applications/Xcode*.app; do
+              [ -d "$app" ] && [ ! -L "$app" ] || continue
+              [[ "$app" =~ [Bb]eta|Release_Candidate|RC ]] && continue
+              version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/version.plist") || continue
+              printf '%s\t%s\n' "$version" "$app"
+            done | sort -V | tail -n 1 | cut -f 2
+          )
+          if [ -z "$newest" ]; then
+            echo "::warning::No Xcode in /Applications; using the active developer tools"
+            exit 0
+          fi
+          echo "DEVELOPER_DIR=$newest/Contents/Developer" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$newest/Contents/Developer" xcodebuild -version
 
       - name: Install dependencies
         working-directory: apps/desktop
@@ -50,7 +71,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: p2file-desktop-${{ matrix.platform }}
+          name: p2file-desktop-${{ matrix.platform == 'xcode-27' && 'macos-latest' || matrix.platform }}
           path: |
             apps/desktop/release/*.dmg
             apps/desktop/release/*.exe

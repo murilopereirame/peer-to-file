@@ -135,6 +135,27 @@ Three GitHub Actions workflows cover building and releasing the desktop app:
   publish a GitHub Release for that tag (draft releases don't trigger a
   build — only publishing one does).
 
+### Self-hosted macOS fallback
+
+macOS builds use GitHub's `xcode-27` runner and the newest released Xcode on
+it. Now and then GitHub has no free macOS runner and drops the job after about
+15 minutes. `apps-release.yml` then builds on a self-hosted Mac, but only if
+the repository owner wrote and published the release. A build that ran and
+failed does not fall back, and neither does `apps-build.yml`.
+
+To set up the Mac (Apple silicon):
+
+1. Add it under **Settings → Actions → Runners → New self-hosted runner** and
+   keep the default labels (`self-hosted`, `macOS`, `ARM64`).
+2. Install Xcode in `/Applications` and the GitHub CLI (`brew install gh`).
+3. This repository is public, so a pull request from a fork can contain a
+   workflow that asks for the self-hosted runner. The check in
+   `apps-release.yml` cannot stop that. Under **Settings → Actions → General**,
+   require approval for **all external contributors**, and read workflow
+   changes before approving a run.
+
+If the Mac is off, the job waits for it for up to 24 hours.
+
 ### Opening the macOS build
 
 Two separate Gatekeeper checks apply to a downloaded macOS app, and it's
