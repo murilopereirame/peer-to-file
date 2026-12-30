@@ -64,7 +64,13 @@ jobs:
 
       - name: Build (electron-builder)
         working-directory: apps/desktop
-        run: npm run build
+        env:
+          # A developer's own Mac has personal certificates in its keychain,
+          # and electron-builder would sign the public app with them.
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        # --arm64: without it, the x64 version of the runner (it also runs on
+        # Apple silicon) builds an Intel app.
+        run: npm run build ${{ runner.os == 'macOS' && '-- --arm64' || '' }}
         # electron-builder ad-hoc signs macOS builds automatically when no
         # signing identity is configured (needed for arm64 to launch at
         # all) — see "Opening the macOS build" in apps/README.md.

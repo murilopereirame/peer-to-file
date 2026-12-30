@@ -145,14 +145,19 @@ failed does not fall back, and neither does `apps-build.yml`.
 
 To set up the Mac (Apple silicon):
 
-1. Add it under **Settings → Actions → Runners → New self-hosted runner** and
-   keep the default labels (`self-hosted`, `macOS`, `ARM64`).
+1. Add it under **Settings → Actions → Runners → New self-hosted runner**,
+   choose the **ARM64** version, and keep the default labels (`self-hosted`,
+   `macOS`, `ARM64`).
 2. Install Xcode in `/Applications` and the GitHub CLI (`brew install gh`).
 3. This repository is public, so a pull request from a fork can contain a
    workflow that asks for the self-hosted runner. The check in
    `apps-release.yml` cannot stop that. Under **Settings → Actions → General**,
    require approval for **all external contributors**, and read workflow
    changes before approving a run.
+
+Certificates in the Mac's keychain are not used: the app gets the same ad-hoc
+signature as on GitHub. GitHub still marks the run as failed after a
+successful fallback, because its own macOS job was dropped.
 
 If the Mac is off, the job waits for it for up to 24 hours.
 
