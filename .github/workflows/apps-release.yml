@@ -4,6 +4,11 @@ name: Apps - Release Build
 # apps-version-bump.yml and publishing the draft/release for that tag).
 # Builds the same unsigned Electron desktop bundles as apps-build.yml, then
 # attaches them to that release as downloadable assets.
+#
+# macOS: GitHub sometimes has no free macOS runner and gives up on the job
+# after about 15 minutes. When that happens to a release published by the
+# repository owner, `macos-self-hosted` builds it on the owner's own Mac. See
+# "Self-hosted macOS fallback" in apps/README.md.
 on:
   release:
     types: [published]
@@ -22,12 +27,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
           - platform: ubuntu-latest
           - platform: windows-latest
     runs-on: ${{ matrix.platform }}
     timeout-minutes: 30
-    steps:
+    steps: &build-steps
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.release.tag_name }}
@@ -35,6 +39,39 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
+
+      # A runner installed as a service does not get Homebrew's PATH.
+      - name: Find gh on the self-hosted Mac
+        if: runner.environment == 'self-hosted'
+        run: |
+          for dir in /opt/homebrew/bin /usr/local/bin; do
+            if [ -d "$dir" ]; then
+              echo "$dir" >> "$GITHUB_PATH"
+              PATH="$PATH:$dir"
+            fi
+          done
+          command -v gh || { echo "::error::Install the GitHub CLI on this Mac: brew install gh"; exit 1; }
+
+      # The newest release of Xcode on the machine; betas and release
+      # candidates are skipped. DEVELOPER_DIR needs no sudo and leaves the
+      # machine's own Xcode choice alone.
+      - name: Use the latest Xcode
+        if: runner.os == 'macOS'
+        run: |
+          newest=$(
+            for app in /Applications/Xcode*.app; do
+              [ -d "$app" ] && [ ! -L "$app" ] || continue
+              [[ "$app" =~ [Bb]eta|Release_Candidate|RC ]] && continue
+              version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/version.plist") || continue
+              printf '%s\t%s\n' "$version" "$app"
+            done | sort -V | tail -n 1 | cut -f 2
+          )
+          if [ -z "$newest" ]; then
+            echo "::warning::No Xcode in /Applications; using the active developer tools"
+            exit 0
+          fi
+          echo "DEVELOPER_DIR=$newest/Contents/Developer" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$newest/Contents/Developer" xcodebuild -version
 
       - name: Install dependencies
         working-directory: apps/desktop
@@ -61,3 +98,63 @@ jobs:
           fi
           gh release upload "${{ github.event.release.tag_name }}" "${files[@]}" \
             --repo "${{ github.repository }}" --clobber
+
+  macos:
+    name: Desktop - Electron (macOS)
+    runs-on: xcode-27
+    timeout-minutes: 30
+    # `macos-result` decides if the run fails, because only it can tell a
+    # broken build from a missing runner.
+    continue-on-error: true
+    steps: *build-steps
+
+  macos-result:
+    name: Check the macOS build
+    needs: macos
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      fallback: ${{ steps.check.outputs.fallback }}
+    steps:
+      - name: Look for a missing runner
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOBS: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs?per_page=100
+          # The owner wrote the release, published it and started this attempt.
+          BY_OWNER: >-
+            ${{ github.event_name == 'release'
+            && github.event.release.author.login == github.repository_owner
+            && github.actor == github.repository_owner
+            && github.triggering_actor == github.repository_owner }}
+        run: |
+          job=$(gh api "$JOBS" --jq '.jobs[] | select(.name == "Desktop - Electron (macOS)") | "\(.conclusion) \(.runner_id // 0)"')
+          echo "macOS job: ${job:-not found}"
+          case "$job" in
+            "success "*)
+              exit 0 ;;
+            "cancelled 0"|"failure 0") ;;
+            *)
+              echo "::error::The macOS build failed. See its job, then re-run all jobs."
+              exit 1 ;;
+          esac
+          if [ "$BY_OWNER" != true ]; then
+            echo "::error::GitHub had no macOS runner, and only a release by the repository owner may use the self-hosted Mac. Re-run all jobs later."
+            exit 1
+          fi
+          echo "::notice::GitHub had no macOS runner. Building on the self-hosted Mac."
+          echo "fallback=true" >> "$GITHUB_OUTPUT"
+
+  macos-self-hosted:
+    name: Desktop - Electron (self-hosted Mac)
+    needs: macos-result
+    # !cancelled(): the default success() also looks at `macos`, which did not
+    # succeed. Cancelling the run by hand must not start this job.
+    if: ${{ !cancelled() && needs.macos-result.outputs.fallback == 'true' }}
+    # ARM64, because electron-builder builds for the machine it runs on.
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 30
+    steps: *build-steps
