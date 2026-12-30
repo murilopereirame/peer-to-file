@@ -112,11 +112,8 @@ export async function pickCacheFolder (): Promise<string | null> {
 
 /** Resolves with where Electron's download manager put the finished
  * download, and whether it says the write completed. */
-export async function awaitDownloadCompletion (ticketId: number, timeoutMs = 10 * 60_000): Promise<DownloadCompletedInfo> {
-  const timeout = new Promise<never>((_resolve, reject) => {
-    setTimeout(() => reject(new Error('timed out waiting for the download to finish')), timeoutMs)
-  })
-  return await Promise.race([window.p2f.awaitDownloadCompletion(ticketId), timeout])
+export async function awaitDownloadCompletion (ticketId: number): Promise<DownloadCompletedInfo> {
+  return await window.p2f.awaitDownloadCompletion(ticketId)
 }
 
 // --- Piece-level repair ------------------------------------------------------
