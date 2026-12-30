@@ -124,9 +124,10 @@ export async function awaitDownloadCompletion (ticketId: number, timeoutMs = 10 
 // re-fetches only the ones that are missing or damaged.
 
 export async function repairSavedDownload (
-  repairId: string, req: RepairRequest, onProgress: (phase: RepairPhase, done: number, total: number) => void
+  repairId: string, req: RepairRequest, onProgress: (phase: RepairPhase, done: number, total: number) => void,
+  refreshUrl: () => Promise<string>
 ): Promise<RepairResult> {
-  return await window.p2f.repairDownload(repairId, req, onProgress)
+  return await window.p2f.repairDownload(repairId, req, onProgress, refreshUrl)
 }
 
 export async function cancelRepair (repairId: string): Promise<void> {

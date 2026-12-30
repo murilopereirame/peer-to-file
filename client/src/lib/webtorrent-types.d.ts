@@ -19,12 +19,15 @@ export interface WTWire {
   remotePort?: number
   peerId?: string
   destroy (): void
-  downloadSpeed (): number
+  destroyed?: boolean
+  downloaded?: number
+  downloadSpeed (bytes?: number): number
   uploadSpeed (): number
 }
 
 export interface WTTorrent {
   infoHash: string
+  pieceLength: number
   name: string
   progress: number
   downloaded: number
@@ -37,6 +40,7 @@ export interface WTTorrent {
   destroyed: boolean
   files: WTFile[]
   wires: WTWire[]
+  on (event: 'wire', fn: (wire: WTWire) => void): void
   on (event: string, fn: (...args: unknown[]) => void): void
   addWebSeed (url: string): void
   removePeer (peerOrId: string): void

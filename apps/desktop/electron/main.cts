@@ -284,18 +284,35 @@ ipcMain.handle('downloads:hashFile', async (_e, filePath: string) => {
 // Fixes a saved download that failed its checksum by re-fetching only the
 // pieces that are missing or damaged (see electron/pieceRepair.cts). Progress
 // goes back to the renderer as downloads:repairProgress events.
+// The renderer is the side that is signed in, so it also gets asked for a new
+// webseed URL (downloads:repairLinkExpired) when the token in the first one
+// expires; the answer comes as downloads:repairLink.
 const repairs = new Map<string, AbortController>()
+const repairLinks = new Map<string, (url: string | null) => void>()
+const isHttpUrl = (url: unknown): url is string => typeof url === 'string' && /^https?:\/\//.test(url)
 ipcMain.handle('downloads:repair', async (e, repairId: string, req: RepairRequest) => {
   if (typeof req?.filePath !== 'string' || !isAbsolute(req.filePath)) throw new Error('repair needs an absolute file path')
-  if (!/^https?:\/\//.test(req.webseed)) throw new Error('repair needs an http(s) webseed URL')
+  if (!isHttpUrl(req.webseed)) throw new Error('repair needs an http(s) webseed URL')
   const controller = new AbortController()
   repairs.set(repairId, controller)
+  const refreshUrl = async (): Promise<string> => {
+    const url = await new Promise<string | null>(resolve => {
+      controller.signal.addEventListener('abort', () => { resolve(null) }, { once: true })
+      if (e.sender.isDestroyed()) { resolve(null); return }
+      repairLinks.set(repairId, resolve)
+      e.sender.send('downloads:repairLinkExpired', repairId)
+    })
+    repairLinks.delete(repairId)
+    if (!isHttpUrl(url)) throw new Error('no new link')
+    return url
+  }
   try {
     return await repairDownload(req, (phase, done, total) => {
       if (!e.sender.isDestroyed()) e.sender.send('downloads:repairProgress', repairId, phase, done, total)
-    }, controller.signal)
+    }, controller.signal, { refreshUrl })
   } finally {
     repairs.delete(repairId)
   }
 })
+ipcMain.handle('downloads:repairLink', (_e, repairId: string, url: string | null) => { repairLinks.get(repairId)?.(url) })
 ipcMain.handle('downloads:cancelRepair', (_e, repairId: string) => { repairs.get(repairId)?.abort() })
