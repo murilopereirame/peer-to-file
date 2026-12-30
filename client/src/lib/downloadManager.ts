@@ -7,8 +7,8 @@
 import type { WTTorrent, WTServer } from './webtorrent-types'
 import { errMessage } from './format'
 import {
-  createDownloadKeys, ensureFileDecryptionPatched, fetchTorrentMeta, getServerEcdhPublicKey, importCtrKey, OpfsChunkStore,
-  opfsAvailable, rawKeyToBase64, responseFromError, setOpfsWorkerFactory, transferDrainCallbacks, transferKeys
+  createDownloadKeys, createWebSeed, ensureFileDecryptionPatched, fetchTorrentMeta, getServerEcdhPublicKey, importCtrKey, OpfsChunkStore,
+  opfsAvailable, rawKeyToBase64, responseFromError, setOpfsWorkerFactory, transferDrainCallbacks, transferKeys, type WebSeed
 } from '@p2f/shared'
 
 // The store lives in @p2f/shared (both apps use it), but the worker it talks
@@ -156,9 +156,12 @@ function clickDownloadLink (href: string, filename?: string): void {
   a.remove()
 }
 
+/** Requests to the server at the same time, for one download. */
+const WEB_CONNECTIONS = 8
+
 interface Tracked {
   torrent: WTTorrent
-  webseed: string
+  webseed: WebSeed
   finished: boolean
   tick: ReturnType<typeof setInterval>
   startedAt: number
@@ -362,27 +365,47 @@ export class DownloadManager {
 
       this.client.add(torrentFile, {
         // more parallel webseed connections: smoother, higher throughput
-        maxWebConns: 8,
+        maxWebConns: WEB_CONNECTIONS,
         // persist verified pieces so a refreshed tab resumes, not restarts
         ...(opfsAvailable() ? { store: OpfsChunkStore } : {})
       }, torrent => {
         if (torrent.files[0]) ensureFileDecryptionPatched(torrent.files[0])
-        this.track(torrent, meta.webseed, entryPath, startPaused)
+        const webseed = createWebSeed(torrent, {
+          connections: WEB_CONNECTIONS,
+          url: meta.webseed,
+          // Its transfer token expires after some hours, however long the
+          // download takes.
+          refreshUrl: async () => {
+            const freshKeys = await createDownloadKeys(rawKeyToBase64(serverPublicKey))
+            try {
+              const fresh = await fetchTorrentMeta(
+                async (pathAndQuery, signal) => await apiFetch(pathAndQuery, { signal }).catch(responseFromError),
+                { path: entryPath, ck: freshKeys.clientPublicKeyBase64, mount: mountId }
+              )
+              if (fresh.infoHash !== meta.infoHash) throw new Error('the file changed on the server')
+              return fresh.webseed
+            } finally {
+              freshKeys.dispose()
+            }
+          }
+        })
+        this.track(torrent, webseed, entryPath, startPaused)
       })
     } catch (err) {
       this.setEntry(entryPath, { status: 'error', message: `failed: ${errMessage(err)}` })
     }
   }
 
-  private pauseTorrent (torrent: WTTorrent): void {
+  private pauseTorrent (torrent: WTTorrent, webseed: WebSeed): void {
     torrent.pause() // stop new peer connections
+    webseed.detach()
     // ...and drop live ones, so paused really means zero bandwidth
     for (const wire of [...torrent.wires]) {
       try { wire.destroy() } catch { /* already gone */ }
     }
   }
 
-  private track (torrent: WTTorrent, webseed: string, entryPath: string, startPaused: boolean): void {
+  private track (torrent: WTTorrent, webseed: WebSeed, entryPath: string, startPaused: boolean): void {
     const t: Tracked = {
       torrent, webseed, finished: false,
       tick: undefined as unknown as ReturnType<typeof setInterval>,
@@ -391,7 +414,7 @@ export class DownloadManager {
     this.tracked.set(entryPath, t)
 
     if (startPaused) {
-      this.pauseTorrent(torrent)
+      this.pauseTorrent(torrent, webseed)
       this.setEntry(entryPath, { status: 'paused', paused: true, canPause: true, started: true })
     } else {
       this.setEntry(entryPath, { status: 'downloading', paused: false, canPause: true, started: true })
@@ -405,7 +428,7 @@ export class DownloadManager {
         addr: wire.remoteAddress
           ? `${wire.remoteAddress}${wire.remotePort ? ':' + wire.remotePort : ''}`
           : wire.type === 'webSeed' ? 'server' : 'address unavailable',
-        speedBytesPerSec: wire.downloadSpeed()
+        speedBytesPerSec: webseed.speed(wire)
       }))
       const elapsedMs = Date.now() - t.startedAt
 
@@ -419,9 +442,10 @@ export class DownloadManager {
       }
 
       // exponential smoothing keeps the displayed speed from jumping around
+      const speed = peers.reduce((sum, p) => sum + p.speedBytesPerSec, 0)
       t.smoothedSpeed = t.smoothedSpeed === 0
-        ? torrent.downloadSpeed
-        : t.smoothedSpeed * 0.7 + torrent.downloadSpeed * 0.3
+        ? speed
+        : t.smoothedSpeed * 0.7 + speed * 0.3
       const eta = t.smoothedSpeed > 0
         ? (torrent.length - torrent.downloaded) / t.smoothedSpeed * 1000
         : Infinity
@@ -439,13 +463,10 @@ export class DownloadManager {
 
       // Resume watchdog. The WebRTC path re-establishes itself via tracker
       // re-announce; the webseed connection is not re-added by WebTorrent
-      // after it dies, so when all sources are gone, re-attach it.
-      if (torrent.numPeers === 0 && Date.now() - t.lastWebseedRetry > 5000) {
+      // after it dies, so re-attach it (also when there are other peers).
+      if (Date.now() - t.lastWebseedRetry > 5000) {
         t.lastWebseedRetry = Date.now()
-        // a dead webconn can linger in the peer table and make addWebSeed a
-        // silent no-op — clear it first
-        try { torrent.removePeer(webseed) } catch { /* not present */ }
-        try { torrent.addWebSeed(webseed) } catch { /* already attached */ }
+        webseed.attach()
       }
     }, 500)
 
@@ -472,7 +493,7 @@ export class DownloadManager {
       this.setEntry(path, { status: 'downloading', paused: false })
       touchDownload(path, { paused: false })
     } else {
-      this.pauseTorrent(t.torrent)
+      this.pauseTorrent(t.torrent, t.webseed)
       this.setEntry(path, { status: 'paused', paused: true })
       touchDownload(path, { paused: true })
     }

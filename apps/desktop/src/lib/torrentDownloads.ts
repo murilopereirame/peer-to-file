@@ -1,6 +1,6 @@
 import {
-  ApiError, createDownloadKeys, ensureFileDecryptionPatched, errMessage, getServerEcdhPublicKey, importCtrKey, OpfsChunkStore,
-  opfsAvailable, rawKeyToBase64, transferKeys, type P2FClient, type PrepareProgress, type TorrentMeta
+  ApiError, createDownloadKeys, createWebSeed, ensureFileDecryptionPatched, errMessage, getServerEcdhPublicKey, importCtrKey, OpfsChunkStore,
+  opfsAvailable, rawKeyToBase64, transferKeys, type P2FClient, type PrepareProgress, type TorrentMeta, type WebSeed
 } from '@p2f/shared'
 import { loadWebTorrent } from './loadWebTorrent'
 import { FsChunkStore } from './fsChunkStore'
@@ -48,9 +48,12 @@ export interface DownloadSnapshot {
   repairedPieces?: number
 }
 
+/** Requests to the server at the same time, for one download. */
+const WEB_CONNECTIONS = 8
+
 interface Tracked {
   torrent: WTTorrent
-  webseed: string
+  webseed: WebSeed
   tick: ReturnType<typeof setInterval>
   startedAt: number
   lastWebseedRetry: number
@@ -408,13 +411,18 @@ export class TorrentDownloadManager {
 
       FsChunkStore.dirs.set(meta.infoHash, cacheDir)
       this.client.add(torrentFile, {
-        maxWebConns: 8,
+        maxWebConns: WEB_CONNECTIONS,
         // Our own store, so save() can drain it piece by piece (see the class
         // comment) and so parts land in the user's chosen cache folder.
         store: FsChunkStore
       }, torrent => {
         if (torrent.files[0]) ensureFileDecryptionPatched(torrent.files[0])
-        this.track(client, torrent, meta.webseed, path, meta.plainSha256, startPaused, savePath)
+        const webseed = createWebSeed(torrent, {
+          connections: WEB_CONNECTIONS,
+          url: meta.webseed,
+          refreshUrl: async () => await this.freshWebseed(client, path, attempt, meta.infoHash)
+        })
+        this.track(client, torrent, webseed, path, meta.plainSha256, startPaused, savePath)
       })
     } catch (err) {
       // Cancelled while preparing: the entry is already gone, and set()
@@ -449,7 +457,7 @@ export class TorrentDownloadManager {
   }
 
   private track (
-    client: P2FClient, torrent: WTTorrent, webseed: string, path: string, plainSha256: string | undefined,
+    client: P2FClient, torrent: WTTorrent, webseed: WebSeed, path: string, plainSha256: string | undefined,
     startPaused: boolean, savePath: string | undefined
   ): void {
     const t: Tracked = {
@@ -459,8 +467,7 @@ export class TorrentDownloadManager {
     this.tracked.set(path, t)
 
     if (startPaused) {
-      torrent.pause()
-      for (const wire of [...torrent.wires]) { try { (wire as unknown as { destroy: () => void }).destroy() } catch { /* gone */ } }
+      this.pauseTorrent(torrent, webseed)
       this.set(path, { status: 'paused' })
     }
 
@@ -494,9 +501,9 @@ export class TorrentDownloadManager {
 
     t.tick = setInterval(() => {
       if (t.finished || torrent.destroyed) { clearInterval(t.tick); return }
-      if (torrent.numPeers === 0 && Date.now() - t.lastWebseedRetry > 5000) {
+      if (!torrent.paused && Date.now() - t.lastWebseedRetry > 5000) {
         t.lastWebseedRetry = Date.now()
-        try { torrent.addWebSeed(webseed) } catch { /* already attached */ }
+        webseed.attach()
       }
       const elapsedMs = Date.now() - t.startedAt
       if (!torrent.paused) {
@@ -505,11 +512,11 @@ export class TorrentDownloadManager {
           addr: wire.remoteAddress
             ? `${wire.remoteAddress}${wire.remotePort ? ':' + wire.remotePort : ''}`
             : wire.type === 'webSeed' ? 'server' : 'address unavailable',
-          speedBytesPerSec: wire.downloadSpeed()
+          speedBytesPerSec: webseed.speed(wire)
         }))
         this.set(path, {
           status: 'downloading', progress: torrent.progress, downloaded: torrent.downloaded,
-          length: torrent.length, speedBytesPerSec: torrent.downloadSpeed, numPeers: torrent.numPeers,
+          length: torrent.length, speedBytesPerSec: peers.reduce((sum, p) => sum + p.speedBytesPerSec, 0), numPeers: torrent.numPeers,
           elapsedMs, peers
         })
       } else {
@@ -547,11 +554,16 @@ export class TorrentDownloadManager {
     if (!torrent.destroyed) this.destroyAndTrackTeardown(torrent)
   }
 
+  private pauseTorrent (torrent: WTTorrent, webseed: WebSeed): void {
+    torrent.pause()
+    webseed.detach()
+    for (const wire of [...torrent.wires]) { try { (wire as unknown as { destroy: () => void }).destroy() } catch { /* gone */ } }
+  }
+
   pause (path: string): void {
     const t = this.tracked.get(path)
     if (!t) return
-    t.torrent.pause()
-    for (const wire of [...t.torrent.wires]) { try { (wire as unknown as { destroy: () => void }).destroy() } catch { /* gone */ } }
+    this.pauseTorrent(t.torrent, t.webseed)
     this.set(path, { status: 'paused' })
     void touchDownload(path, { paused: true })
   }
@@ -560,6 +572,7 @@ export class TorrentDownloadManager {
     const t = this.tracked.get(path)
     if (!t) return
     t.torrent.resume()
+    t.lastWebseedRetry = 0 // connect again on the next tick
     this.set(path, { status: 'downloading' })
     void touchDownload(path, { paused: false })
   }
@@ -775,6 +788,15 @@ export class TorrentDownloadManager {
     }
   }
 
+  /** The web seed URL with a new transfer token: the old one expires after some
+   * hours, however long the download takes. */
+  private async freshWebseed (client: P2FClient, path: string, attempt: symbol, infoHash: string): Promise<string> {
+    const { meta, keys } = await this.freshMeta(client, path, attempt, 'renewing the download link')
+    keys.dispose()
+    if (meta.infoHash !== infoHash) throw new Error('the file changed on the server')
+    return meta.webseed
+  }
+
   /** "Repair" on a finished download whose checksum didn't match: checks the
    * saved file piece by piece and re-downloads only the bad pieces. */
   async repair (client: P2FClient, path: string): Promise<void> {
@@ -825,7 +847,7 @@ export class TorrentDownloadManager {
         webseed: meta.webseed
       }, (phase, done, total) => {
         if (this.repairIds.get(path) === repairId) this.set(path, { repair: { phase, done, total } })
-      })
+      }, async () => await this.freshWebseed(client, path, attempt, infoHash))
       if (result.damaged.length > 0) {
         console.warn(`[p2f] repaired ${result.damaged.length} of ${result.pieces} pieces`, { path: savedTo, pieces: result.damaged })
       }

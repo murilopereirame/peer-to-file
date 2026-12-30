@@ -198,7 +198,9 @@ Entries of files that have been gone for 180 days are removed when the server st
 
 - **Network drop mid-download (tab stays open):** nothing restarts. The tracker
   connection re-announces with backoff, the WebRTC channel is re-established, and the
-  client re-attaches the webseed if all sources died. Already-verified pieces are kept;
+  client re-attaches the webseed. A webseed request that is cut off, or gets no byte for
+  15 s, goes on from the byte it stopped at, always with 8 requests at a time, and an
+  expired webseed URL is renewed during the download. Already-verified pieces are kept;
   only missing pieces are requested. This holds across a full server restart too, because
   torrent metadata is deterministic — the infohash for an unchanged file is stable.
 - **Refreshing or closing the tab:** verified pieces are persisted in the browser's

@@ -78,7 +78,8 @@ export interface P2FBridge {
   cacheListKeys: (dir: string) => Promise<string[]>
   awaitDownloadCompletion: (ticketId: number) => Promise<DownloadCompletedInfo>
   repairDownload: (
-    repairId: string, req: RepairRequest, onProgress: (phase: RepairPhase, done: number, total: number) => void
+    repairId: string, req: RepairRequest, onProgress: (phase: RepairPhase, done: number, total: number) => void,
+    refreshUrl: () => Promise<string>
   ) => Promise<RepairResult>
   cancelRepair: (repairId: string) => Promise<void>
   getSetting: <T>(key: string) => Promise<T | undefined>

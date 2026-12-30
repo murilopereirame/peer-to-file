@@ -17,11 +17,14 @@ declare global {
     type?: string
     remoteAddress?: string
     remotePort?: number
-    downloadSpeed: () => number
+    destroyed?: boolean
+    downloaded?: number
+    downloadSpeed: (bytes?: number) => number
   }
 
   interface WTTorrent {
     infoHash: string
+    pieceLength: number
     files: WTFile[]
     length: number
     downloaded: number
@@ -36,7 +39,7 @@ declare global {
     destroy: (opts?: { destroyStore?: boolean }, cb?: () => void) => void
     addWebSeed: (url: string) => void
     removePeer: (id: string) => void
-    on: (event: 'done' | 'error', cb: (err?: unknown) => void) => void
+    on: ((event: 'done' | 'error', cb: (err?: unknown) => void) => void) & ((event: 'wire', cb: (wire: WTWire) => void) => void)
   }
 
   interface WTServer {

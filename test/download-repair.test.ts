@@ -11,7 +11,9 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
+import http from 'node:http'
 import { createRequire } from 'node:module'
+import type { AddressInfo } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -23,7 +25,7 @@ type FetchRange = (start: number, end: number, signal: AbortSignal) => Promise<U
 interface RepairModule {
   parseTorrentLayout: (torrent: Uint8Array) => { pieceLength: number, length: number, pieceHashes: string[] }
   ctrXorAt: (data: Uint8Array, offset: number, key: Uint8Array, iv: Uint8Array) => Buffer
-  webseedFetcher: (url: string) => FetchRange
+  webseedFetcher: (url: string, refreshUrl?: () => Promise<string>, opts?: { idleMs?: number, outageMs?: number }) => FetchRange
   repairDownload: (
     req: { filePath: string, torrent: Uint8Array, key: Uint8Array, iv: Uint8Array, webseed: string },
     onProgress?: unknown, signal?: AbortSignal, fetchRange?: FetchRange
@@ -158,4 +160,30 @@ test('data that fails its piece hash is never written', async () => {
   )
   const after = await fs.readFile(out)
   assert.deepEqual(after.subarray(0, pieceLength), truncated, 'good pieces are left untouched')
+})
+
+test('fetching goes on after a drop, a stuck connection and an expired link', async () => {
+  const ranges: string[] = []
+  const server = http.createServer((req, res) => {
+    const [, from, to] = /bytes=(\d+)-(\d+)/.exec(req.headers.range!)!
+    const start = Number(from)
+    const end = Number(to)
+    ranges.push(`${req.url} ${start}`)
+    if (ranges.length === 3) { res.writeHead(401).end(); return }
+    res.writeHead(206, { 'Content-Length': end - start + 1 })
+    if (ranges.length === 1) { res.write(content.subarray(start, start + 1000)); setTimeout(() => res.destroy(), 50); return }
+    if (ranges.length === 2) { res.write(content.subarray(start, start + 1000)); return }
+    res.end(content.subarray(start, end + 1))
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  try {
+    const fetchRange = repair.webseedFetcher(`${base}/old`, async () => `${base}/new`, { idleMs: 200 })
+    const data = await fetchRange(0, 9999, new AbortController().signal)
+    assert.equal(sha256(data), sha256(content.subarray(0, 10000)))
+    assert.deepEqual(ranges, ['/old 0', '/old 1000', '/old 2000', '/new 2000'])
+  } finally {
+    server.closeAllConnections()
+    server.close()
+  }
 })

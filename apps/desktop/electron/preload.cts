@@ -65,18 +65,26 @@ const api = {
     ipcRenderer.invoke('downloads:awaitCompletion', ticketId),
 
   /** Re-fetches only the missing/damaged pieces of a saved download (see
-   * electron/pieceRepair.cts). `onProgress` gets called until it settles. */
+   * electron/pieceRepair.cts). `onProgress` gets called until it settles,
+   * `refreshUrl` when the server no longer accepts the webseed URL. */
   repairDownload: async (
-    repairId: string, req: RepairRequest, onProgress: (phase: RepairPhase, done: number, total: number) => void
+    repairId: string, req: RepairRequest, onProgress: (phase: RepairPhase, done: number, total: number) => void,
+    refreshUrl: () => Promise<string>
   ): Promise<RepairResult> => {
     const listener = (_e: unknown, id: string, phase: RepairPhase, done: number, total: number): void => {
       if (id === repairId) onProgress(phase, done, total)
     }
+    const onLinkExpired = (_e: unknown, id: string): void => {
+      if (id !== repairId) return
+      refreshUrl().catch(() => null).then(async url => { await ipcRenderer.invoke('downloads:repairLink', repairId, url) }).catch(() => {})
+    }
     ipcRenderer.on('downloads:repairProgress', listener)
+    ipcRenderer.on('downloads:repairLinkExpired', onLinkExpired)
     try {
       return await ipcRenderer.invoke('downloads:repair', repairId, req)
     } finally {
       ipcRenderer.off('downloads:repairProgress', listener)
+      ipcRenderer.off('downloads:repairLinkExpired', onLinkExpired)
     }
   },
   cancelRepair: (repairId: string): Promise<void> => ipcRenderer.invoke('downloads:cancelRepair', repairId),

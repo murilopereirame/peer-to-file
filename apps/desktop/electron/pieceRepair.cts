@@ -268,16 +268,85 @@ async function fetchVerifiedPiece (
   throw lastErr instanceof Error ? lastErr : new Error(`could not fetch piece ${index}`)
 }
 
+const IDLE_MS = 15_000 // silence for this long means a stuck connection
+const OUTAGE_MS = 180_000 // without a byte for this long, the attempt fails
+const REFRESH_MIN_MS = 10_000
+
 /** Range fetch against the webseed (/api/raw), which authorizes by the
- * transfer token in its URL — no cookies needed. */
-export function webseedFetcher (url: string): FetchRange {
-  return async (start, end, signal) => {
-    const res = await fetch(url, { headers: { Range: `bytes=${start}-${end}` }, signal })
-    if (res.status !== 206) {
-      await res.body?.cancel().catch(() => {})
-      throw new Error(`server answered HTTP ${res.status} to a range request`)
+ * transfer token in its URL — no cookies needed. A dropped or stuck connection
+ * goes on from the byte it stopped at. The token expires after some hours:
+ * `refreshUrl` then asks for a new URL. */
+export function webseedFetcher (
+  webseed: string, refreshUrl?: () => Promise<string>, { idleMs = IDLE_MS, outageMs = OUTAGE_MS } = {}
+): FetchRange {
+  let url = webseed
+  let refreshing: Promise<void> | null = null
+  let refreshedAt = 0
+  // One refresh for all the requests that are refused together.
+  const refresh = async (refused: string): Promise<void> => {
+    if (!refreshUrl || url !== refused) return
+    if (!refreshing) {
+      if (Date.now() - refreshedAt < REFRESH_MIN_MS) return
+      refreshedAt = Date.now()
+      refreshing = refreshUrl()
+        .then(fresh => { url = fresh }, err => { console.warn('[p2f] could not renew the download link:', err) })
+        .finally(() => { refreshing = null })
     }
-    return new Uint8Array(await res.arrayBuffer())
+    await refreshing
+  }
+
+  return async (start, end, signal) => {
+    const out = new Uint8Array(end - start + 1)
+    let got = 0
+    let lastByteAt = Date.now()
+    for (let failures = 0; ;) {
+      signal.throwIfAborted()
+      const used = url
+      const before = got
+      const stuck = new AbortController()
+      let idle: NodeJS.Timeout | undefined
+      const alive = (): void => {
+        clearTimeout(idle)
+        idle = setTimeout(() => { stuck.abort(new Error('the connection is stuck')) }, idleMs)
+      }
+      let status = 0
+      try {
+        alive()
+        const res = await fetch(used, {
+          headers: { Range: `bytes=${start + got}-${end}` }, signal: AbortSignal.any([signal, stuck.signal])
+        })
+        status = res.status
+        if (status !== 206 || !res.body) {
+          await res.body?.cancel().catch(() => {})
+          throw new Error(`server answered HTTP ${status} to a range request`)
+        }
+        for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+          alive()
+          if (chunk.length > out.length - got) throw new Error('the server sent more than was asked for')
+          out.set(chunk, got)
+          got += chunk.length
+          lastByteAt = Date.now()
+        }
+        if (got < out.length) throw new Error('the connection was closed early')
+        return out
+      } catch (err) {
+        signal.throwIfAborted()
+        failures = got > before ? 1 : failures + 1
+        const refused = status === 401 || status === 403
+        if (refused) {
+          clearTimeout(idle)
+          await refresh(used)
+          if (url !== used) { lastByteAt = Date.now(); continue }
+        }
+        // Worth waiting for: a lost connection, a server that is down or
+        // busy, or a new link. Not for a file that is gone.
+        const temporary = status === 0 || status === 206 || status === 429 || status >= 500 || (refused && refreshUrl)
+        if (!temporary || Date.now() - lastByteAt > outageMs) throw err
+      } finally {
+        clearTimeout(idle)
+      }
+      await abortableDelay(Math.min(500 * 2 ** (failures - 1), 8000), signal)
+    }
   }
 }
 
